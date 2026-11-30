@@ -1,3 +1,5 @@
+import { randomBytes } from 'node:crypto';
+
 import { z } from 'zod';
 
 import { withTx, type Db } from '../db/pool.js';
@@ -18,6 +20,7 @@ interface GroupRow {
   about: string;
   only_admins_post: boolean;
   created_at: Date;
+  invite_code: string | null;
   my_role: 'member' | 'admin';
 }
 
@@ -33,7 +36,7 @@ export const chatGroupsRoutes: Routes = async (app, { deps, guards }) => {
   /** The group, if I am in it. Otherwise "not found" (never reveals that it exists). */
   async function mine(db: Db, id: string, universityId: string, userId: string): Promise<GroupRow> {
     const { rows } = await db.query<GroupRow>(
-      `SELECT c.id, c.name, c.about, c.only_admins_post, c.created_at, cm.role AS my_role
+      `SELECT c.id, c.name, c.about, c.only_admins_post, c.created_at, c.invite_code, cm.role AS my_role
          FROM conversations c JOIN conversation_members cm ON cm.conversation_id = c.id AND cm.user_id = $3
         WHERE c.id = $1 AND c.university_id = $2 AND c.kind = 'custom'`,
       [id, universityId, userId],
@@ -84,6 +87,8 @@ export const chatGroupsRoutes: Routes = async (app, { deps, guards }) => {
       onlyAdminsPost: g.only_admins_post,
       createdAt: ms(g.created_at),
       myRole: g.my_role,
+      /** Only admins get to see the code. */
+      inviteCode: g.my_role === 'admin' ? g.invite_code : null,
       members: rows.map(r => ({ uid: r.id, name: r.name, photoUrl: r.photo_url, role: r.role, joinedAt: ms(r.joined_at), isMe: r.id === viewerId })),
     };
   };
@@ -218,6 +223,7 @@ export const chatGroupsRoutes: Routes = async (app, { deps, guards }) => {
     if (!done.rowCount) {
       throw notFound('That person is not in this group.');
     }
+    await postSystemMessage(pool, g.id, m.universityId, m.userId, `made ${await namesOf(pool, [uuid(req.params.userId)])} an admin`);
     tell(await memberIds(pool, g.id), g.id);
     return reply.status(200).send({ ok: true });
   });
@@ -233,10 +239,91 @@ export const chatGroupsRoutes: Routes = async (app, { deps, guards }) => {
       if (admins.rows.length <= 1 && admins.rows[0]?.user_id === target) {
         throw conflict('A group needs at least one admin. Make someone else an admin first.', 'last_admin');
       }
-      await c.query("UPDATE conversation_members SET role = 'member' WHERE conversation_id = $1 AND user_id = $2", [g.id, target]);
+      const done = await c.query("UPDATE conversation_members SET role = 'member' WHERE conversation_id = $1 AND user_id = $2 AND role = 'admin'", [g.id, target]);
+      if (done.rowCount) {
+        await postSystemMessage(c, g.id, m.universityId, m.userId, `removed ${await namesOf(c, [target])} as an admin`);
+      }
     });
     tell(await memberIds(pool, g.id), g.id);
     return reply.status(200).send({ ok: true });
+  });
+
+  // ── invite codes ─────────────────────────────────────────────────────────────
+  // An admin can make a code and share it (in any chat). Anyone at the same university who has the code can join;
+  // a new person sees only what is said from then on. Making a new code (or turning it off) stops the old one.
+  const joinLimit = { config: { rateLimit: { max: deps.config.nodeEnv === 'test' ? 100_000 : 20, timeWindow: '1 minute' } } };
+  const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I
+  const newCode = () => Array.from(randomBytes(10), b => CODE_ALPHABET[b % CODE_ALPHABET.length]).join('');
+  const cleanCode = (raw: string) => raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 20);
+
+  app.post<{ Params: { id: string } }>('/chats/groups/:id/invite', { preHandler: guards.member, ...joinLimit }, async req => {
+    const m = req.member!;
+    const g = await mine(pool, uuid(req.params.id), m.universityId, m.userId);
+    mustAdmin(g);
+    const code = newCode();
+    await pool.query('UPDATE conversations SET invite_code = $2 WHERE id = $1', [g.id, code]);
+    return { code };
+  });
+
+  app.delete<{ Params: { id: string } }>('/chats/groups/:id/invite', member, async (req, reply) => {
+    const m = req.member!;
+    const g = await mine(pool, uuid(req.params.id), m.universityId, m.userId);
+    mustAdmin(g);
+    await pool.query('UPDATE conversations SET invite_code = NULL WHERE id = $1', [g.id]);
+    return reply.status(204).send();
+  });
+
+  /** The group a code opens, if the code is live and the group is at my university (otherwise "not found"). */
+  const byCode = async (raw: string, universityId: string) => {
+    const code = cleanCode(raw);
+    const { rows } = await pool.query<{ id: string; name: string; about: string; people: number }>(
+      `SELECT c.id, c.name, c.about, (SELECT count(*)::int FROM conversation_members WHERE conversation_id = c.id) AS people
+         FROM conversations c WHERE c.invite_code = $1 AND c.university_id = $2 AND c.kind = 'custom'`,
+      [code, universityId],
+    );
+    if (code.length < 6 || !rows[0]) {
+      throw notFound('This invite code is not valid any more.');
+    }
+    return rows[0];
+  };
+
+  app.get<{ Params: { code: string } }>('/chats/groups/join/:code', { preHandler: guards.member, ...joinLimit }, async req => {
+    const m = req.member!;
+    const g = await byCode(req.params.code, m.universityId);
+    const inIt = await pool.query('SELECT 1 FROM conversation_members WHERE conversation_id = $1 AND user_id = $2', [g.id, m.userId]);
+    return { id: g.id, name: g.name, about: g.about, people: g.people, alreadyIn: (inIt.rowCount ?? 0) > 0 };
+  });
+
+  app.post<{ Params: { code: string } }>('/chats/groups/join/:code', { preHandler: guards.member, ...joinLimit }, async (req, reply) => {
+    const m = req.member!;
+    const g = await byCode(req.params.code, m.universityId);
+    const result = await withTx(pool, async c => {
+      await c.query('SELECT 1 FROM conversations WHERE id = $1 FOR UPDATE', [g.id]); // two people taking the last place
+      const inIt = await c.query('SELECT 1 FROM conversation_members WHERE conversation_id = $1 AND user_id = $2', [g.id, m.userId]);
+      if (inIt.rowCount) {
+        return 'already' as const;
+      }
+      const n = (await c.query<{ n: number }>('SELECT count(*)::int AS n FROM conversation_members WHERE conversation_id = $1', [g.id])).rows[0]!.n;
+      if (n >= MAX_MEMBERS) {
+        throw conflict(`This group is full (${MAX_MEMBERS} people).`, 'group_full');
+      }
+      // Somebody who blocked me (or I blocked) among the admins: the group is not for me.
+      const clash = await c.query(
+        `SELECT 1 FROM conversation_members cm JOIN user_blocks b ON (b.blocker_id = cm.user_id AND b.blocked_id = $2) OR (b.blocker_id = $2 AND b.blocked_id = cm.user_id)
+          WHERE cm.conversation_id = $1 AND cm.role = 'admin' LIMIT 1`,
+        [g.id, m.userId],
+      );
+      if (clash.rowCount) {
+        throw forbidden('You cannot join this group.');
+      }
+      await c.query("INSERT INTO conversation_members (conversation_id, university_id, user_id, added_by, joined_at) VALUES ($1, $2, $3, $3, clock_timestamp())", [g.id, m.universityId, m.userId]);
+      await postSystemMessage(c, g.id, m.universityId, m.userId, 'joined using the invite code');
+      return 'joined' as const;
+    });
+    if (result === 'joined') {
+      tell(await memberIds(pool, g.id), g.id);
+    }
+    return reply.status(200).send({ id: g.id, title: g.name, joined: result === 'joined' });
   });
 
   // An admin deletes the whole group, with its messages, for everyone.
